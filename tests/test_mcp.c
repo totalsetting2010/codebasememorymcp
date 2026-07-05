@@ -26,6 +26,7 @@
 #define cbm_chdir _chdir
 #define cbm_getcwd _getcwd
 #else
+#include <signal.h>
 #include <sys/wait.h> /* waitpid — #845 fork+alarm harness */
 #include <unistd.h>
 #define cbm_chdir chdir
@@ -2086,6 +2087,102 @@ TEST(tool_manage_adr_unified_backend_issue256) {
 
     cbm_mcp_server_free(srv);
     PASS();
+}
+
+TEST(tool_manage_adr_update_waits_for_pipeline_lock) {
+#ifdef _WIN32
+    SKIP_PLATFORM("fork-based pipeline lock test is POSIX-only");
+#else
+    char cache[256];
+    snprintf(cache, sizeof(cache), "/tmp/cbm-adr-lock-cache-XXXXXX");
+    if (!cbm_mkdtemp(cache)) {
+        PASS();
+    }
+
+    const char *saved = getenv("CBM_CACHE_DIR");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    const char *project = "adr-lock-project";
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+    cbm_store_t *setup = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(setup);
+    ASSERT_EQ(cbm_store_upsert_project(setup, project, "/tmp/adr-lock-project"), CBM_STORE_OK);
+    cbm_store_close(setup);
+
+    int start_pipe[2];
+    ASSERT_EQ(pipe(start_pipe), 0);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(start_pipe[0]);
+        close(start_pipe[1]);
+        cleanup_project_db(cache, project);
+        restore_cache_dir(saved_copy);
+        free(saved_copy);
+        cbm_rmdir(cache);
+        FAIL("fork failed");
+    }
+
+    if (pid == 0) {
+        close(start_pipe[1]);
+        char token = 0;
+        ssize_t nread = read(start_pipe[0], &token, 1);
+        close(start_pipe[0]);
+        if (nread != 1) {
+            _exit(3);
+        }
+        alarm(5);
+        cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+        if (!srv) {
+            _exit(4);
+        }
+        char *resp =
+            cbm_mcp_handle_tool(srv, "manage_adr",
+                                "{\"project\":\"adr-lock-project\",\"mode\":\"update\","
+                                "\"content\":\"## PURPOSE\\nLocked ADR write.\\n\"}");
+        bool ok = resp && strstr(resp, "updated");
+        free(resp);
+        cbm_mcp_server_free(srv);
+        _exit(ok ? 0 : 5);
+    }
+
+    close(start_pipe[0]);
+    ASSERT_TRUE(cbm_pipeline_lock_project(project));
+    ASSERT_EQ(write(start_pipe[1], "x", 1), 1);
+    close(start_pipe[1]);
+
+    cbm_usleep(100000);
+    cbm_store_t *pre = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(pre);
+    cbm_adr_t adr;
+    memset(&adr, 0, sizeof(adr));
+    ASSERT_NEQ(cbm_store_adr_get(pre, project, &adr), CBM_STORE_OK);
+    cbm_store_close(pre);
+
+    cbm_pipeline_unlock();
+
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+
+    cbm_store_t *post = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(post);
+    memset(&adr, 0, sizeof(adr));
+    ASSERT_EQ(cbm_store_adr_get(post, project, &adr), CBM_STORE_OK);
+    ASSERT_NOT_NULL(adr.content);
+    ASSERT_NOT_NULL(strstr(adr.content, "Locked ADR write."));
+    cbm_store_adr_free(&adr);
+    cbm_store_close(post);
+
+    cleanup_project_db(cache, project);
+    restore_cache_dir(saved_copy);
+    free(saved_copy);
+    cbm_rmdir(cache);
+    PASS();
+#endif
 }
 
 TEST(tool_index_repository_reports_store_backed_adr) {
@@ -4797,6 +4894,7 @@ SUITE(mcp) {
     RUN_TEST(tool_manage_adr_no_project);
     RUN_TEST(tool_manage_adr_get_with_existing_adr);
     RUN_TEST(tool_manage_adr_unified_backend_issue256);
+    RUN_TEST(tool_manage_adr_update_waits_for_pipeline_lock);
     RUN_TEST(tool_index_repository_reports_store_backed_adr);
     RUN_TEST(tool_index_repository_dot_uses_absolute_project_key_and_preserves_adr);
     RUN_TEST(index_supervisor_gate_requires_marked_host_issue845);
