@@ -605,6 +605,88 @@ TEST(sw_oversized_node) {
     PASS();
 }
 
+TEST(sw_stream_open_does_not_truncate_destination) {
+    char path[256];
+    ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
+
+    const char sentinel[] = "old-db-visible-until-finalize";
+    FILE *fp = fopen(path, "wb");
+    ASSERT(fp != NULL);
+    ASSERT_EQ(fwrite(sentinel, 1, sizeof(sentinel) - 1, fp), sizeof(sentinel) - 1);
+    ASSERT_EQ(fclose(fp), 0);
+
+    cbm_db_writer_t *w = cbm_writer_open(path);
+    ASSERT(w != NULL);
+
+    char buf[64] = {0};
+    fp = fopen(path, "rb");
+    ASSERT(fp != NULL);
+    size_t n = fread(buf, 1, sizeof(sentinel) - 1, fp);
+    ASSERT_EQ(fclose(fp), 0);
+    ASSERT_EQ(n, sizeof(sentinel) - 1);
+    ASSERT_EQ(memcmp(buf, sentinel, sizeof(sentinel) - 1), 0);
+
+    int rc = cbm_writer_finalize(w, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0,
+                                 NULL, 0, NULL, 0, NULL, 0);
+    ASSERT_EQ(rc, 0);
+
+    sqlite3 *db = NULL;
+    rc = sqlite3_open(path, &db);
+    ASSERT_EQ(rc, SQLITE_OK);
+
+    sqlite3_stmt *stmt = NULL;
+    sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &stmt, NULL);
+    rc = sqlite3_step(stmt);
+    ASSERT_EQ(rc, SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "ok");
+    sqlite3_finalize(stmt);
+
+    sqlite3_close(db);
+    unlink(path);
+    PASS();
+}
+
+TEST(sw_publish_removes_destination_sidecars) {
+    char path[256];
+    ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
+
+    char wal[320];
+    char shm[320];
+    snprintf(wal, sizeof(wal), "%s-wal", path);
+    snprintf(shm, sizeof(shm), "%s-shm", path);
+
+    FILE *fp = fopen(wal, "wb");
+    ASSERT(fp != NULL);
+    ASSERT_EQ(fwrite("stale-wal", 1, 9, fp), 9);
+    ASSERT_EQ(fclose(fp), 0);
+
+    fp = fopen(shm, "wb");
+    ASSERT(fp != NULL);
+    ASSERT_EQ(fwrite("stale-shm", 1, 9, fp), 9);
+    ASSERT_EQ(fclose(fp), 0);
+
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-07-07T00:00:00Z", NULL, 0,
+                          NULL, 0, NULL, 0, NULL, 0);
+    ASSERT_EQ(rc, 0);
+    ASSERT(access(wal, F_OK) != 0);
+    ASSERT(access(shm, F_OK) != 0);
+
+    sqlite3 *db = NULL;
+    rc = sqlite3_open(path, &db);
+    ASSERT_EQ(rc, SQLITE_OK);
+
+    sqlite3_stmt *stmt = NULL;
+    sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &stmt, NULL);
+    rc = sqlite3_step(stmt);
+    ASSERT_EQ(rc, SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "ok");
+    sqlite3_finalize(stmt);
+
+    sqlite3_close(db);
+    unlink(path);
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 SUITE(sqlite_writer) {
@@ -615,4 +697,6 @@ SUITE(sqlite_writer) {
     RUN_TEST(sw_empty);
     RUN_TEST(sw_multi_page);
     RUN_TEST(sw_oversized_node);
+    RUN_TEST(sw_stream_open_does_not_truncate_destination);
+    RUN_TEST(sw_publish_removes_destination_sidecars);
 }
